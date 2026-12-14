@@ -2,8 +2,66 @@
 #include <Windows.h>
 #include <fstream>
 #include <filesystem>
+#include <unordered_map>
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+
+#include "xmem.h"
+#include "tls.h"
+
+struct memory_state
+{
+	uint64_t total_memory;
+	uint64_t used_memory;
+
+public:
+	memory_state()
+	{
+		total_memory = 8ULL * 1024 * 1024 * 1024;
+		used_memory = 0;
+	}
+
+	uint64_t get_available_memory()
+	{
+		if (used_memory >= total_memory)
+			return 0;
+
+		return total_memory - used_memory;
+	}
+};
+struct console_data
+{
+	std::unordered_map<std::string, FARPROC> hle_functions{};
+	memory_state guest_memory;
+
+public:
+	console_data()
+	{
+		guest_memory = memory_state();
+	}
+
+	void register_hle_functions()
+	{
+		hle_functions = std::unordered_map<std::string, FARPROC>{
+			{"xmem.dll!XMemAlloc", (FARPROC)&XMemAlloc},
+			{"xmem.dll!XMemFree", (FARPROC)&XMemFree},
+			{"xmem.dll!XMemVirtualAlloc", (FARPROC)&XMemVirtualAlloc}
+		};
+	}
+
+	FARPROC get_hle_function(std::string key) const
+	{
+		auto it = hle_functions.find(key);
+
+		if (it == hle_functions.end())
+			return nullptr;
+
+		return it->second;
+	}
+};
 
 std::vector<char> read_master(std::string path)
 {
@@ -21,6 +79,9 @@ std::vector<char> read_master(std::string path)
 int main(int argc, char* argv[])
 {
 	if (argc < 2) return 1;
+
+	console_data console{};
+	console.register_hle_functions();
 
 	std::printf("reading master\n");
 	std::vector<char> master_data = read_master(argv[1]);
@@ -49,7 +110,6 @@ int main(int argc, char* argv[])
 	std::printf("parsing imports\n");
 	auto import_dir = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 	auto image_desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(image_base + import_dir.VirtualAddress);
-
 	while (image_desc->Name != 0)
 	{
 		char* library_name = reinterpret_cast<char*>(image_base + image_desc->Name);
@@ -60,32 +120,76 @@ int main(int argc, char* argv[])
 
 		while (original_thunk->u1.AddressOfData != 0)
 		{
+			FARPROC function_addr = NULL;
+			std::string function_name = "";
+			std::string function_key = "";
+
 			bool is_ordinal = IMAGE_SNAP_BY_ORDINAL64(original_thunk->u1.Ordinal);
 
 			if (!is_ordinal)
 			{
 				auto import_by_name = reinterpret_cast<PIMAGE_IMPORT_BY_NAME>(image_base + original_thunk->u1.AddressOfData);
-				
-				if (library)
-				{
-					FARPROC function_addr = GetProcAddress(library, import_by_name->Name);
-					std::printf("found: %s!%s | 0x%x\n", library_name, import_by_name->Name, function_addr);
-				}
-				else
-				{
-					std::printf("not implemented: %s!%s\n", library_name, import_by_name->Name);
-				}
+				function_name = import_by_name->Name;
+
+				if(library)
+					function_addr = GetProcAddress(library, function_name.c_str());
 			}
 			else
 			{
+				auto ordinal = IMAGE_ORDINAL64(original_thunk->u1.Ordinal);
+				function_name = std::format("Ordinal_{}", ordinal);
 
+				if (library)
+					function_addr = GetProcAddress(library, MAKEINTRESOURCEA(ordinal));
+			}
+
+			if (!function_addr)
+			{
+				function_key = std::format("{}!{}", library_name, function_name);
+				function_addr = console.get_hle_function(function_key);
+			}
+
+			if (function_addr)
+			{
+				first_thunk->u1.Function = (ULONGLONG)function_addr;
 			}
 
 			original_thunk++;
+			first_thunk++;
 		}
 
 		image_desc++;
 	}
+
+	std::printf("parsing tls\n");
+	auto tls_dir = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+	auto tls_desc = reinterpret_cast<IMAGE_TLS_DIRECTORY64*>(image_base + tls_dir.VirtualAddress);
+
+	auto image_va = nt_headers->OptionalHeader.ImageBase;
+	auto image_size = nt_headers->OptionalHeader.SizeOfImage;
+
+	auto start_data = tls_desc->StartAddressOfRawData;
+	auto end_data = tls_desc->EndAddressOfRawData;
+
+	auto raw_size = end_data - start_data;
+	auto total_size = raw_size + tls_desc->SizeOfZeroFill;
+
+	auto tls_template = image_base + (start_data - image_va);
+	auto* tls_data = current_tls_data();
+
+	std::printf("copying tls\n");
+	std::memcpy(tls_data, tls_template, raw_size);
+	std::memset(tls_data + raw_size, 0, tls_desc->SizeOfZeroFill);
+
+	std::printf("getting tls index address\n");
+
+	auto index_va = tls_desc->AddressOfIndex;
+	auto index_rva = index_va - image_va;
+
+	auto tls_index_ptr = reinterpret_cast<DWORD*>(image_base + index_rva);
+
+	std::printf("tls index: %lu\n", _tls_index);
+	std::printf("tls data: %p\n", (void*)tls_data);
 
 	return 0;
 }
