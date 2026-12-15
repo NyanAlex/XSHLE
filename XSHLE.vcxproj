@@ -129,6 +129,7 @@
     <ClCompile Include="XSHLE.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="d3d12_xs.h" />
     <ClInclude Include="tls.h" />
     <ClInclude Include="xmem.h" />
   </ItemGroup>

@@ -97,6 +97,13 @@ inline void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocatio
 		return VirtualAlloc(address, size, type, PAGE_READWRITE);
 	}
 
+	if (!address && allocation_type == 0x20403000 &&
+		attributes == 0x181 && protection == PAGE_READWRITE)
+	{
+		return VirtualAlloc(nullptr, size,
+			MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	}
+
 	if (allocation_type == xbox_allocate &&
 		((attributes == 0x183 && protection == 0x22004) ||
 		 (attributes == 0x283 && protection == 0x2404)))

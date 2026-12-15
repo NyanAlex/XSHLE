@@ -9,8 +9,17 @@
 #include <cstring>
 #include <thread>
 
+#include "xcrdapi.h"
+#include "d3d12_xs.h"
 #include "xmem.h"
+
 #include "tls.h"
+
+enum console_type
+{
+	SERIES_S,
+	SERIES_X
+};
 
 struct memory_state
 {
@@ -20,7 +29,24 @@ struct memory_state
 public:
 	memory_state()
 	{
-		total_memory = 8ULL * 1024 * 1024 * 1024;
+		total_memory = 10ULL * 1024 * 1024 * 1024;
+		used_memory = 0;
+	}
+
+	memory_state(console_type type)
+	{
+		total_memory = 0;
+
+		switch (type)
+		{
+		case SERIES_S:
+			total_memory = 10ULL * 1024 * 1024 * 1024;
+			break;
+		case SERIES_X:
+			total_memory = 16ULL * 1024 * 1024 * 1024;
+			break;
+		}
+
 		used_memory = 0;
 	}
 
@@ -32,36 +58,39 @@ public:
 		return total_memory - used_memory;
 	}
 };
-struct console_data
+
+struct console_profile
 {
-	std::unordered_map<std::string, FARPROC> hle_functions{};
-	memory_state guest_memory;
+	memory_state memory;
 
 public:
-	console_data()
+	console_profile()
 	{
-		guest_memory = memory_state();
+		memory = memory_state();
 	}
 
-	void register_hle_functions()
+	console_profile(console_type type)
 	{
-		hle_functions = std::unordered_map<std::string, FARPROC>{
-			{"xmem.dll!XMemAlloc", (FARPROC)&XMemAlloc},
-			{"xmem.dll!XMemFree", (FARPROC)&XMemFree},
-			{"xmem.dll!XMemVirtualAlloc", (FARPROC)&XMemVirtualAlloc}
-		};
-	}
-
-	FARPROC get_hle_function(std::string key) const
-	{
-		auto it = hle_functions.find(key);
-
-		if (it == hle_functions.end())
-			return nullptr;
-
-		return it->second;
+		memory = memory_state(type);
 	}
 };
+
+std::unordered_map<std::string, void*> hle_functions = {
+			{"xmem.dll!XMemAlloc", &XMemAlloc},
+			{"xmem.dll!XMemFree", &XMemFree},
+			{"xmem.dll!XMemVirtualAlloc", &XMemVirtualAlloc},
+			{"d3d12_xs.dll!D3D12ConfigureVirtualMemoryX", &D3D12ConfigureVirtualMemoryX}
+};
+
+FARPROC get_hle_function(std::string key)
+{
+	auto it = hle_functions.find(key);
+
+	if (it == hle_functions.end())
+		return nullptr;
+
+	return (FARPROC)it->second;
+}
 
 std::vector<char> read_master(std::string path)
 {
@@ -80,36 +109,66 @@ int main(int argc, char* argv[])
 {
 	if (argc < 2) return 1;
 
-	console_data console{};
-	console.register_hle_functions();
+	console_profile console(SERIES_S);
 
-	std::printf("reading master\n");
+	printf("reading master\n");
 	std::vector<char> master_data = read_master(argv[1]);
 
-	std::printf("parsing dos header\n");
+	printf("parsing dos header\n");
 	auto dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(master_data.data());
 	
-	std::printf("parsing nt headers\n");
+	printf("parsing nt headers\n");
 	auto nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(master_data.data() + dos_header->e_lfanew);
 
-	std::printf("allocating memory\n");
+	printf("allocating memory\n");
 	uint8_t* image_base = (uint8_t*)VirtualAlloc((void*)nt_headers->OptionalHeader.ImageBase, nt_headers->OptionalHeader.SizeOfImage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	memcpy(image_base, master_data.data(), nt_headers->OptionalHeader.SizeOfHeaders);
 
-	std::printf("copying sections\n");
+	printf("copying sections\n");
 	auto section = IMAGE_FIRST_SECTION(nt_headers);
 	for (int x = 0; x < nt_headers->FileHeader.NumberOfSections; x++)
 	{
 		if (section[x].SizeOfRawData > 0)
 		{
-			memcpy(image_base + section[x].VirtualAddress, master_data.data() + section[x].PointerToRawData, section[x].SizeOfRawData);
-			std::printf("section %.8s copied\n", section[x].Name);
+			bool e = section[x].Characteristics & IMAGE_SCN_MEM_EXECUTE;
+			bool w = section[x].Characteristics & IMAGE_SCN_MEM_WRITE;
+			bool r = section[x].Characteristics & IMAGE_SCN_MEM_READ;
+			
+			std::string section_access = std::format("{}{}{}", e ? "E" : "-", w ? "W" : "-", r ? "R" : "-");
+			DWORD access_type = PAGE_NOACCESS;
+
+			if (r)
+				access_type = PAGE_READONLY;
+
+			if (w)
+				access_type = PAGE_READWRITE;
+
+			if (e)
+				access_type = PAGE_EXECUTE;
+
+			if (r && e)
+				access_type = PAGE_EXECUTE_READ;
+
+			if (w && e)
+				access_type = PAGE_EXECUTE_READWRITE;
+
+			auto dest_addr = image_base + section[x].VirtualAddress;
+			size_t raw_data_size = section[x].SizeOfRawData;
+
+			memcpy(dest_addr, master_data.data() + section[x].PointerToRawData, raw_data_size);
+			
+			DWORD old_protect;
+			VirtualProtect(dest_addr, raw_data_size, access_type, &old_protect);
+
+			printf("%.8s %s\n", section[x].Name, section_access.c_str());
 		}
 	}
 
-	std::printf("parsing imports\n");
+	printf("parsing imports\n");
 	auto import_dir = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
 	auto image_desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(image_base + import_dir.VirtualAddress);
+	
+	std::vector<std::string> missing_keys;
 	while (image_desc->Name != 0)
 	{
 		char* library_name = reinterpret_cast<char*>(image_base + image_desc->Name);
@@ -146,12 +205,21 @@ int main(int argc, char* argv[])
 			if (!function_addr)
 			{
 				function_key = std::format("{}!{}", library_name, function_name);
-				function_addr = console.get_hle_function(function_key);
+				function_addr = get_hle_function(function_key);
 			}
 
 			if (function_addr)
 			{
+				DWORD old_protect = 0;
+				VirtualProtect(&first_thunk->u1.Function, sizeof(function_addr), PAGE_READWRITE, &old_protect);
+
 				first_thunk->u1.Function = (ULONGLONG)function_addr;
+
+				VirtualProtect(&first_thunk->u1.Function, sizeof(function_addr), old_protect, &old_protect);
+			}
+			else
+			{
+				missing_keys.push_back(function_key);
 			}
 
 			original_thunk++;
@@ -160,8 +228,9 @@ int main(int argc, char* argv[])
 
 		image_desc++;
 	}
+	printf("missing imports: %zu\n", missing_keys.size());
 
-	std::printf("parsing tls\n");
+	printf("parsing tls\n");
 	auto tls_dir = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
 	auto tls_desc = reinterpret_cast<IMAGE_TLS_DIRECTORY64*>(image_base + tls_dir.VirtualAddress);
 
@@ -171,25 +240,76 @@ int main(int argc, char* argv[])
 	auto start_data = tls_desc->StartAddressOfRawData;
 	auto end_data = tls_desc->EndAddressOfRawData;
 
+	if (end_data < start_data || start_data < image_va || end_data > image_va+image_size)
+	{
+		printf("out of range!\n");
+		return 1;
+	}
+
 	auto raw_size = end_data - start_data;
 	auto total_size = raw_size + tls_desc->SizeOfZeroFill;
+	
+	if (total_size > tls_capacity) 
+	{
+		printf("total size > tls_capacity!\n");
+		return 1;
+	}
 
 	auto tls_template = image_base + (start_data - image_va);
 	auto* tls_data = current_tls_data();
 
-	std::printf("copying tls\n");
-	std::memcpy(tls_data, tls_template, raw_size);
-	std::memset(tls_data + raw_size, 0, tls_desc->SizeOfZeroFill);
-
-	std::printf("getting tls index address\n");
+	memcpy(tls_data, tls_template, raw_size);
+	memset(tls_data + raw_size, 0, tls_desc->SizeOfZeroFill);
 
 	auto index_va = tls_desc->AddressOfIndex;
 	auto index_rva = index_va - image_va;
 
 	auto tls_index_ptr = reinterpret_cast<DWORD*>(image_base + index_rva);
 
-	std::printf("tls index: %lu\n", _tls_index);
-	std::printf("tls data: %p\n", (void*)tls_data);
+	// binding game tls
+	*tls_index_ptr = _tls_index;
 
-	return 0;
+	printf("XSHLE tls index: %lu\n", _tls_index);
+	printf("game tls index: %lu\n", *tls_index_ptr);
+	printf("tls data: %p\n", (void*)tls_data);
+
+	std::vector<DWORD> tls_callbacks;
+	auto table_va = tls_desc->AddressOfCallBacks;
+	if (table_va)
+	{
+		auto offset = table_va - image_va;
+		while (true)
+		{
+			uint64_t callback_va = 0;
+
+			if (offset > image_size || image_size - offset < sizeof(callback_va))
+				return 1;
+
+			memcpy(&callback_va, image_base + offset, sizeof(callback_va));
+
+			if (!callback_va)
+				break;
+
+			if (callback_va < image_va || callback_va - image_va >= image_size)
+				return 1;
+
+			tls_callbacks.push_back(static_cast<DWORD>(callback_va - image_va));
+			offset += sizeof(callback_va);
+		}
+	}
+	else
+	{
+		printf("table va wasnt found\n");
+	}
+
+	for (DWORD callback_rva : tls_callbacks)
+	{
+		auto callback = reinterpret_cast<PIMAGE_TLS_CALLBACK>(image_base + callback_rva);
+		callback(image_base, DLL_PROCESS_ATTACH, nullptr);
+	}
+
+	auto entry_rva = nt_headers->OptionalHeader.AddressOfEntryPoint;
+	auto entry_point = reinterpret_cast<int(*)()>(image_base + entry_rva);
+
+	return entry_point();
 }
